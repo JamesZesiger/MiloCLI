@@ -1,7 +1,7 @@
 // Milo's full-screen layout: a fixed header, a scrolling workspace (or a
 // side-by-side diff), a status line and the input box.
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Box, Text, render, useApp, useInput, usePaste, useStdin, useStdout, useWindowSize } from 'ink'
+import { Box, Text, render, useApp, useInput, type Key, usePaste, useStdin, useStdout, useWindowSize } from 'ink'
 import wrapAnsi from 'wrap-ansi'
 import stringWidth from 'string-width'
 import { basename, relative, resolve } from 'node:path'
@@ -227,6 +227,8 @@ const MOUSE_ON = '\x1b[?1002h\x1b[?1006h'
 const MOUSE_OFF = '\x1b[?1006l\x1b[?1002l'
 const MOUSE_REPORT = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g
 const WHEEL_LINES = 3
+// How long a lone Esc waits to see if it's really the start of a split sequence.
+const ESCAPE_WAIT_MS = 60
 
 type Mouse =
   | { kind: 'wheel'; direction: -1 | 1; x: number; y: number }
@@ -1620,7 +1622,7 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
     pasteText(text)
   })
 
-  useInput((ch, key) => {
+  const onKey = (ch: string, key: Key) => {
     const state = getState()
     const asking = state.pending
     // Ctrl+Backspace, or Alt+Backspace as in shells, deletes a word.
@@ -1838,6 +1840,32 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
       if (ch.length > 1) return pasteText(ch)
       edit(input.slice(0, cursor) + ch + input.slice(cursor), cursor + ch.length)
     }
+  }
+
+  // A sequence the terminal sends in two parts, like a mouse wheel report, can
+  // reach Ink slowly enough that it reports the lone ESC as the Esc key and the
+  // rest ("[<64;30;10M") as typing. So Esc waits a moment, and is dropped with
+  // the rest when that follows; otherwise it goes on as a real Esc.
+  const heldEscape = useRef<{ timer: NodeJS.Timeout; key: Key }>(undefined)
+  const keyHandler = useRef(onKey)
+  keyHandler.current = onKey
+  useInput((ch, key) => {
+    const held = heldEscape.current
+    if (held) {
+      clearTimeout(held.timer)
+      heldEscape.current = undefined
+      if (/^[[O]/.test(ch)) return
+      onKey('', held.key)
+    }
+    if (key.escape && !ch) {
+      const timer = setTimeout(() => {
+        heldEscape.current = undefined
+        keyHandler.current('', key)
+      }, ESCAPE_WAIT_MS)
+      heldEscape.current = { timer, key }
+      return
+    }
+    onKey(ch, key)
   })
 
   return (
