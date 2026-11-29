@@ -1,7 +1,7 @@
 // Milo's full-screen layout: a fixed header, a scrolling workspace (or a
 // side-by-side diff), a status line and the input box.
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Box, Text, render, useApp, useInput, usePaste, useStdin, useStdout, useWindowSize } from 'ink'
+import { Box, Text, render, useApp, useInput, type Key, usePaste, useStdin, useStdout, useWindowSize } from 'ink'
 import wrapAnsi from 'wrap-ansi'
 import stringWidth from 'string-width'
 import { basename, relative, resolve } from 'node:path'
@@ -9,10 +9,10 @@ import { CHARACTER_NAMES, mascot } from './characters.js'
 import { c, type Mood } from './milo.js'
 import { portrait, type Size } from './portrait.js'
 import { align } from './diff.js'
-import { folds, logLines } from './render.js'
+import { folds, logLines, pinnedLines } from './render.js'
 import { highlight, isEmpty, selectedText, type Selection } from './select.js'
 import { ago, allSessions, nameSession, characterCommand, completion, settingsCommand, themeCommand, formatAgents, formatCommands, formatSessions, formatStatus, pickSession, recentSessions } from './commands.js'
-import { imageFile, pasteImage } from './images.js'
+import { imageFile, isVideo, pasteMedia } from './images.js'
 import { forget, isPinned, pinnedIds, setTitle, titleOf, togglePin } from './marks.js'
 import { treeRows, type Row } from './explorer.js'
 import { appendOutput, changeDir, completeCommand, completeMention, loadCommands, poshPrompt, runCommand, stopCommand, type LastRun } from './terminal.js'
@@ -65,7 +65,7 @@ const HELP = [
   '  Ctrl+O         show or hide the last file change',
   '  Ctrl+B         show or hide the file explorer',
   '  Ctrl+T         show or hide the sessions list',
-  '  Ctrl+V / Alt+V paste an image from the clipboard',
+  '  Ctrl+V / Alt+V paste an image or video from the clipboard, or a copied image or video file',
   '  Drag           select text in the workspace; letting go copies it',
   '  Click          show a long prompt of yours in full, or fold it again; on a tool, show its change or open its file',
   '  ↑ ↓            move between the input\'s lines, then through earlier prompts',
@@ -100,8 +100,8 @@ const HELP = [
   '  Ctrl+← / →     move by word; Ctrl+Home / End go to the start or end',
   '  Ctrl+Backspace delete the word before the cursor',
   '  Esc            back to the explorer; Ctrl+B closes both and goes back to talking to Milo',
-  'Image files named in a prompt (typed or dragged in) are sent as pictures, and @path sends a file\'s contents.',
-  'Pastes over 100 characters, images and links show as [Pasted text #1], [Image #2] or [Link #3]; they go in full.',
+  'Image files named in a prompt (typed or dragged in) are sent as pictures, videos as frames (needs ffmpeg), and @path sends a file\'s contents.',
+  'Pastes over 100 characters, images, videos and links show as [Pasted text #1], [Image #2], [Video #3] or [Link #4]; they go in full.',
   'Anything else, including Claude Code commands like /context, /compact and /usage, goes to Claude.',
   `Milo's own settings, like default_mode = "Auto", live in ${SETTINGS_FILE}.`,
 ].join('\n')
@@ -227,6 +227,8 @@ const MOUSE_ON = '\x1b[?1002h\x1b[?1006h'
 const MOUSE_OFF = '\x1b[?1006l\x1b[?1002l'
 const MOUSE_REPORT = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g
 const WHEEL_LINES = 3
+// How long a lone Esc waits to see if it's really the start of a split sequence.
+const ESCAPE_WAIT_MS = 60
 
 type Mouse =
   | { kind: 'wheel'; direction: -1 | 1; x: number; y: number }
@@ -397,6 +399,7 @@ const Workspace = ({
   lines,
   first,
   offset,
+  pinned,
   selection,
   glow,
 }: {
@@ -405,6 +408,7 @@ const Workspace = ({
   lines: string[]
   first: number
   offset: number
+  pinned: string[]
   selection: Selection | undefined
   glow: Glow
 }) => {
@@ -418,6 +422,7 @@ const Workspace = ({
   } else {
     view = lines.slice(first, first + innerHeight).map((line, i) => highlight(line, first + i, selection))
     if (offset > 0) view[view.length - 1] = c.dim(`── ${offset} more line${offset === 1 ? '' : 's'} below · PgDn ──`)
+    pinned.forEach((line, i) => (view[i] = line))
   }
   return (
     <Panel label="Workspace" width={width} height={height} glow={glow}>
@@ -900,8 +905,29 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
   const innerWidth = mainWidth - 4
   const innerHeight = Math.max(1, workspaceHeight - 2)
   const { lines: log, owners } = useMemo(() => logLines(s.entries, innerWidth, opened), [s.entries, innerWidth, opened])
+  // Scrolled up, the view stays on the same lines as more arrive below; at the
+  // very bottom it follows them. Set during render so no frame shows it jump.
+  const logLength = useRef(log.length)
+  const grown = log.length - logLength.current
+  logLength.current = log.length
+  if (grown && scroll > 0) setScroll(v => Math.max(0, v + grown))
   const offset = Math.min(scroll, Math.max(0, log.length - innerHeight))
   const first = Math.max(0, log.length - offset - innerHeight)
+  // Where each prompt starts in the log (the blank line above it).
+  const promptStarts = useMemo(
+    () => owners.flatMap((entry, i) => (entry.kind === 'user' && owners[i - 1] !== entry ? [i] : [])),
+    [owners],
+  )
+  // The prompt above the top of the view stays pinned there, and the next one
+  // pushes it out a line at a time as it comes up, as sticky headers do.
+  const section = promptStarts.findLast(start => start + 1 < first)
+  const pinnedEntry = section === undefined || innerHeight < 5 ? undefined : owners[section]
+  const header = useMemo(
+    () => (pinnedEntry?.kind === 'user' ? pinnedLines(pinnedEntry.text, innerWidth) : []),
+    [pinnedEntry, innerWidth],
+  )
+  const nextPrompt = promptStarts.find(start => start > (section ?? -1)) ?? Infinity
+  const pinned = header.slice(Math.max(0, first + header.length - nextPrompt))
   const showEditor = shellMode && !diff && !!doc
   // The terminal pane sits under the open file once there's output, or fills the space without one.
   const showTerminal = shellMode && !diff && (!doc || termLines.length > 0 || !!job)
@@ -1009,14 +1035,14 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
   }
 
   /** A short label for pasted content, which the input shows in its place until it's sent, as Claude Code does. */
-  const label = (kind: 'Pasted text' | 'Image' | 'Link', content: string) => {
+  const label = (kind: 'Pasted text' | 'Image' | 'Video' | 'Link', content: string) => {
     const breaks = content.split('\n').length - 1
     const name = `[${kind} #${pastes.current.size + 1}${breaks ? ` +${breaks} line${breaks === 1 ? '' : 's'}` : ''}]`
     pastes.current.set(name, content)
     return name
   }
-  /** An image file's label; a path with spaces goes quoted so it's still found as one. */
-  const imageLabel = (path: string) => label('Image', /\s/.test(path) ? `"${path}"` : path)
+  /** An image or video file's label; a path with spaces goes quoted so it's still found as one. */
+  const imageLabel = (path: string) => label(isVideo(path) ? 'Video' : 'Image', /\s/.test(path) ? `"${path}"` : path)
   /** The text with each paste label back to what it stands for. */
   const expand = (text: string) => {
     for (const [name, content] of pastes.current) text = text.replaceAll(name, () => content)
@@ -1024,7 +1050,7 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
   }
   /** The paste label that ends just before `at`, if one does. */
   const labelBefore = (text: string, at: number) => {
-    const name = /\[(?:Pasted text|Image|Link) #\d+(?: \+\d+ lines?)?\]$/.exec(text.slice(0, at))?.[0]
+    const name = /\[(?:Pasted text|Image|Video|Link) #\d+(?: \+\d+ lines?)?\]$/.exec(text.slice(0, at))?.[0]
     return name && pastes.current.has(name) ? name : undefined
   }
   /** Where Ctrl+Backspace deletes back to: past a paste label, a word or run of symbols and the spaces after it, or a line break. */
@@ -1035,7 +1061,7 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
     const gone = /(\w+|[^\w\s]+)?[^\S\n]*$/.exec(text.slice(0, at))![0].length
     return Math.max(0, at - (gone || 1))
   }
-  /** Puts pasted text at the cursor; long text, links and image files go in as labels, except on the command line. */
+  /** Puts pasted text at the cursor; long text, links and image and video files go in as labels, except on the command line. */
   const pasteText = (text: string) => {
     const clean = text.replace(/\r\n?/g, '\n')
     const image = shellMode ? undefined : imageFile(clean)
@@ -1053,16 +1079,17 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
     edit(now.slice(0, at) + shown + now.slice(at), at + shown.length)
   }
 
-  /** Adds the clipboard's image at the cursor, or `fallback` (the pasted text) when there is none. */
+  /** Adds the clipboard's image or copied files at the cursor, or `fallback` (the pasted text) when there are none. */
   const pasteClipboardImage = (fallback = '') => {
     setNotice('Checking the clipboard…')
-    void pasteImage().then(file => {
+    void pasteMedia().then(files => {
       // The clipboard takes a moment; insert uses where the cursor is now.
-      if (file) {
-        insert(imageLabel(file))
-        return setNotice('Image pasted')
+      if (files.length) {
+        for (const file of files) insert(imageLabel(file))
+        const kind = files.every(isVideo) ? 'Video' : files.some(isVideo) ? 'File' : 'Image'
+        return setNotice(files.length === 1 ? `${kind} pasted` : `${files.length} ${kind.toLowerCase()}s pasted`)
       }
-      if (!fallback) return setNotice('No image on the clipboard')
+      if (!fallback) return setNotice('No image or video on the clipboard')
       pasteText(fallback)
       setNotice('')
     })
@@ -1553,6 +1580,11 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
     if (event.kind === 'press') setFocus('input')
     if (diff || shellMode || !log.length) return
     if (event.kind === 'press') {
+      // A click on the pinned prompt goes to it in the log.
+      if (inWorkspace(event.x, event.y) && event.y - WORKSPACE_TOP < pinned.length && section !== undefined) {
+        setScroll(Math.max(0, log.length - innerHeight - (section + 1)))
+        return setSelection(undefined)
+      }
       dragging.current = inWorkspace(event.x, event.y)
       const at = pointAt(event.x, event.y)
       setSelection(dragging.current ? { anchor: at, head: at } : undefined)
@@ -1590,7 +1622,7 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
     pasteText(text)
   })
 
-  useInput((ch, key) => {
+  const onKey = (ch: string, key: Key) => {
     const state = getState()
     const asking = state.pending
     // Ctrl+Backspace, or Alt+Backspace as in shells, deletes a word.
@@ -1808,6 +1840,32 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
       if (ch.length > 1) return pasteText(ch)
       edit(input.slice(0, cursor) + ch + input.slice(cursor), cursor + ch.length)
     }
+  }
+
+  // A sequence the terminal sends in two parts, like a mouse wheel report, can
+  // reach Ink slowly enough that it reports the lone ESC as the Esc key and the
+  // rest ("[<64;30;10M") as typing. So Esc waits a moment, and is dropped with
+  // the rest when that follows; otherwise it goes on as a real Esc.
+  const heldEscape = useRef<{ timer: NodeJS.Timeout; key: Key }>(undefined)
+  const keyHandler = useRef(onKey)
+  keyHandler.current = onKey
+  useInput((ch, key) => {
+    const held = heldEscape.current
+    if (held) {
+      clearTimeout(held.timer)
+      heldEscape.current = undefined
+      if (/^[[O]/.test(ch)) return
+      onKey('', held.key)
+    }
+    if (key.escape && !ch) {
+      const timer = setTimeout(() => {
+        heldEscape.current = undefined
+        keyHandler.current('', key)
+      }, ESCAPE_WAIT_MS)
+      heldEscape.current = { timer, key }
+      return
+    }
+    onKey(ch, key)
   })
 
   return (
@@ -1854,6 +1912,7 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
             lines={log}
             first={first}
             offset={offset}
+            pinned={pinned}
             selection={selection}
             glow={glow}
           />
