@@ -12,25 +12,9 @@ export type Character = {
   faces: Record<Mood, string>
   /** Paws on the input box, under the status-line face. */
   paws: boolean
-  /** The five-line face drawn when there's no room or color for the portrait. */
-  face: (mood: Mood) => string[]
-  /** The one-word face plain mode puts before its lines. */
-  small: (mood: Mood) => string
   verbs: string[]
   past: string[]
 }
-
-const EYES: Record<Mood, string> = { idle: 'o o', thinking: '- -', working: '0 0', error: 'x x' }
-
-const catFace = (mood: Mood) => [
-  '  /\\_____/\\  ',
-  ` (  ${EYES[mood]}  ) `,
-  ' (  =^=  )  ',
-  '  )     (   ',
-  ' (__)-(__)  ',
-]
-
-const catSmall = (mood: Mood) => `=^${EYES[mood].replace(' ', '')}^=`
 
 export const CHARACTERS = {
   milo: {
@@ -41,8 +25,6 @@ export const CHARACTERS = {
 - When you finish a task, end with one line starting with "Caught:" that sums up what changed.`,
     faces: { idle: '|ᐠ｡ꞈ｡ᐟ|', thinking: '|ᐠ-ꞈ-ᐟ|', working: '|ᐠ•ꞈ•ᐟ|', error: '|ᐠ×ꞈ×ᐟ|' },
     paws: true,
-    face: catFace,
-    small: catSmall,
     verbs: [
       'Purring',
       'Kneading',
@@ -63,8 +45,6 @@ export const CHARACTERS = {
 - When you finish a task, end with one line starting with "Swatted:" that sums up what changed.`,
     faces: { idle: '|ᐠ¬ꞈ¬ᐟ|', thinking: '|ᐠ-ꞈ-ᐟ|', working: '|ᐠ•ꞈ•ᐟ|', error: '|ᐠ×ꞈ×ᐟ|' },
     paws: true,
-    face: catFace,
-    small: catSmall,
     verbs: [
       'Judging the code',
       'Side-eyeing the bug',
@@ -82,11 +62,6 @@ export const CHARACTERS = {
     about: 'Claude Code, with no mascot',
     faces: { idle: '✻', thinking: '✻', working: '✻', error: '✗' },
     paws: false,
-    face: mood => {
-      const mid = { idle: '*', thinking: '-', working: '+', error: 'x' }[mood]
-      return ['   \\  |  /   ', '    \\ | /    ', ` ---- ${mid} ---- `, '    / | \\    ', '   /  |  \\   ']
-    },
-    small: mood => (mood === 'error' ? '✗' : '✻'),
     verbs: ['Thinking', 'Working', 'Considering', 'Pondering', 'Mulling it over'],
     past: ['finished', 'wrapped it up', 'got it done'],
   },

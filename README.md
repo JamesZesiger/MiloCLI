@@ -57,8 +57,8 @@ npm link
 milo
 ```
 
-Milo works in the folder you start it from. In a terminal it runs full screen;
-when piped, or with `--plain`, it runs line by line.
+Milo works in the folder you start it from, and runs full screen in the
+terminal.
 
 | Script              | What it does                                    |
 | ------------------- | ----------------------------------------------- |
@@ -271,9 +271,8 @@ conversation, waiting for any reply in progress to finish. Characters live in
 
 ```
 src/
-  index.ts      entry point: full screen or plain mode
+  index.ts      entry point
   tui.tsx       the full-screen app (Ink)
-  plain.ts      line-by-line mode
   session.ts    the background Claude Code session
   commands.ts   Milo's slash commands
   explorer.ts   the file tree
