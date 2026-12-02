@@ -1,7 +1,7 @@
 // The tools a local model gets: looking around the session's folder, and
-// fetching a web page. Nothing writes or runs commands. Reads stay inside the
-// folder; fetching reaches outside the machine, so it asks first unless the
-// mode is Auto or the user said always.
+// searching the web and reading pages. Nothing writes or runs commands. Reads
+// stay inside the folder; the web reaches outside the machine, so it asks
+// first unless the mode is Auto or the user said always.
 import { execFile } from 'node:child_process'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
@@ -79,23 +79,77 @@ export const globPattern = (glob: string) => {
   return new RegExp(`^${pattern}$`)
 }
 
+const entities = (text: string) =>
+  text
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#x?27;|&#39;/g, "'")
+    .replace(/&amp;/g, '&')
+
 const readPage = async (url: string, signal: AbortSignal) => {
   const response = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]), redirect: 'follow' })
   const body = await response.text()
   const type = response.headers.get('content-type') ?? ''
   const text = type.includes('html')
-    ? body
-        .replace(/<(script|style|noscript|svg)\b[\s\S]*?<\/\1>/gi, ' ')
-        .replace(/<\/(p|div|h\d|li|tr|br|section|article)>/gi, '\n')
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/&nbsp;/g, ' ')
-        .replace(/&amp;/g, '&')
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
+    ? entities(
+        body
+          .replace(/<(script|style|noscript|svg)\b[\s\S]*?<\/\1>/gi, ' ')
+          .replace(/<\/(p|div|h\d|li|tr|br|section|article)>/gi, '\n')
+          .replace(/<[^>]+>/g, ' '),
+      )
         .replace(/[ \t]+/g, ' ')
         .replace(/\n\s*\n+/g, '\n\n')
     : body
   return `${response.status} ${response.url}\n\n${text.trim()}`
+}
+
+export type Result = { title: string; url: string; snippet: string }
+
+const flat = (html = '') => entities(html.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim()
+
+/** The results on a DuckDuckGo Lite page: each link, and the summary under it. */
+export const parseResults = (html: string): Result[] =>
+  [...html.matchAll(/<a[^>]*href="([^"]+)"[^>]*class='result-link'>([\s\S]*?)<\/a>([\s\S]*?)(?=<a\b[^>]*class='result-link'|$)/g)]
+    .map(([, url, title, rest]) => ({
+      title: flat(title),
+      url: entities(url!),
+      snippet: flat(/class='result-snippet'>([\s\S]*?)<\/td>/.exec(rest!)?.[1]),
+    }))
+    .filter(result => /^https?:\/\//.test(result.url))
+
+/** The results in a Bing RSS feed. */
+export const parseFeed = (xml: string): Result[] =>
+  [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)]
+    .map(([, item]) => {
+      const field = (name: string) => flat(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(item!)?.[1])
+      return { title: field('title'), url: field('link'), snippet: field('description') }
+    })
+    .filter(result => /^https?:\/\//.test(result.url))
+
+const AGENT = 'Mozilla/5.0 (X11; Linux x86_64) Milo'
+
+/**
+ * DuckDuckGo's Lite page answers scripts without a key, and picks local
+ * results by the asker's address, so "weather" finds the weather here. It
+ * turns away a burst of searches with a challenge page, and Bing's feed
+ * stands in until it lets them through again; Bing's guess at the location
+ * is often wrong, so its results say so.
+ */
+const searchWeb = async (query: string, signal: AbortSignal): Promise<{ results: Result[]; note?: string }> => {
+  const timeout = () => AbortSignal.any([signal, AbortSignal.timeout(20_000)])
+  const duck = await fetch('https://lite.duckduckgo.com/lite/', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': AGENT },
+    body: new URLSearchParams({ q: query }),
+    signal: timeout(),
+  })
+  const page = await duck.text()
+  if (duck.status === 200 && !/anomaly/i.test(page)) return { results: parseResults(page) }
+  const bing = await fetch(`https://www.bing.com/search?format=rss&q=${encodeURIComponent(query)}`, { headers: { 'user-agent': AGENT }, signal: timeout() })
+  if (!bing.ok) throw new Error('Web search is turning Milo away for now. Answer from what you have, or web_fetch a page you know.')
+  return { results: parseFeed(await bing.text()), note: "(From Bing: these may not be local to the user, so check a result's place before relying on it.)" }
 }
 
 export const DECLINED = 'The user declined this action.'
@@ -172,10 +226,27 @@ const TOOLS: Record<string, Tool> = {
       }
     },
   },
+  web_search: {
+    schema: schema(
+      'web_search',
+      'Searches the web and lists the top results, each with its title, URL and a summary. Use it for anything current or outside the folder: news, weather, prices, releases, documentation. Results are local to where the user is, so "weather today" finds their weather without asking where they are. Then web_fetch the most promising result to read it.',
+      { query: { type: 'string', description: 'What to search for, as you would type it into a search engine.' } },
+      ['query'],
+    ),
+    run: async ({ query }, { mode, signal, ask }) => {
+      const words = String(query ?? '').trim()
+      if (!words) throw new Error('query is empty')
+      if (mode !== 'auto' && ask && !(await ask('Web search', words))) return DECLINED
+      const { results, note } = await searchWeb(words, signal)
+      if (!results.length) return 'No results. Try other words.'
+      const list = results.slice(0, 8).map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}\n   ${r.snippet}`)
+      return cap([...(note ? [note] : []), ...list].join('\n\n'))
+    },
+  },
   web_fetch: {
     schema: schema(
       'web_fetch',
-      'Fetches a web page and returns its text. Use it for documentation and other public pages.',
+      'Fetches a web page and returns its text. Use it to read a result from web_search, or documentation and other public pages.',
       { url: { type: 'string', description: 'The full http or https URL.' } },
       ['url'],
     ),

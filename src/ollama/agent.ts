@@ -1,6 +1,8 @@
 // Milo's own agent loop for local models: send the conversation to Ollama,
 // run any tools the model asks for, send back what they found, and go round
-// until it answers without asking for more.
+// until it answers without asking for more. Small models are quick to say
+// they can't, so an answer like that gets sent back once or twice with a
+// nudge to use the tools.
 import { readFileSync } from 'node:fs'
 import { mascot, persona } from '../characters.js'
 import type { TurnEnd } from '../codex.js'
@@ -11,12 +13,36 @@ import { DECLINED, runTool, toolSchemas } from './tools.js'
 
 // Rounds of tool calls in one turn before Milo stops it.
 const MAX_STEPS = 25
+// Times one turn's answer is sent back for giving up.
+const MAX_NUDGES = 2
+// Searches in one turn: more than this and the model is going round in circles,
+// and search engines start turning Milo away.
+const MAX_SEARCHES = 5
 
 const GUIDE = [
   'You are working in a terminal app called Milo, in the folder the user is working in.',
-  'Your tools only look: read_file, list_dir, glob and grep read the working folder, and web_fetch reads a web page. You cannot change files or run commands; say what to change instead.',
+  'Your tools only look: read_file, list_dir, glob and grep read the working folder; web_search searches the web and web_fetch reads a page. You cannot change files or run commands; say what to change instead.',
+  'Use your tools before you answer. Never say you cannot access the internet, real-time or current information: you can, with web_search and web_fetch. For anything current (weather, news, prices, scores, releases, documentation), web_search first, then web_fetch the best result, and answer from what you read.',
   'Look before you answer questions about the code, and name the files and lines you mean.',
+  "If a tool fails or finds nothing, try other words, another result or another file before giving up. Ask the user only for what your tools can't find out.",
 ].join('\n')
+
+const NUDGE =
+  'You have tools for this. Use them now rather than saying you cannot: web_search for anything current or on the web, then web_fetch a result to read it; read_file, list_dir, glob and grep for the folder. Then answer the question.'
+
+// Answers that give up rather than look. The weak ones are only giving up
+// when the model hasn't looked at anything yet: after a search, "I can't
+// find…" may be the honest answer.
+const GIVES_UP =
+  /\b(real[- ]?time|up[- ]to[- ]date (information|data)|current (date|time|weather|events|information|data)|as an ai|(knowledge|training) (cutoff|data)|(internet|web) access|browse the (web|internet))\b/i
+const MAY_GIVE_UP = /\b(don'?t|do not|can'?t|cannot|unable to|not able to)\b[^.]{0,40}\b(access|browse|check|look up|retrieve|fetch|provide|know)\b/i
+
+/** Whether an answer gives up instead of using the tools; `looked` is whether it used any this turn. */
+export const gaveUp = (text: string, looked: boolean) => !text.trim() || GIVES_UP.test(text) || (!looked && MAY_GIVE_UP.test(text))
+
+/** Today, as the system prompt states it: models don't know the date unless told. */
+const today = () =>
+  new Date().toLocaleString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' })
 
 const PLAN = 'Plan mode is on: look around and propose a plan, but change nothing until the user switches modes.'
 
@@ -31,7 +57,7 @@ export const modelInfo = (model: string) => {
 /** The system message a conversation starts with. */
 export const systemMessage = (mode: string, instructions = persona()): Message => ({
   role: 'system',
-  content: [instructions, GUIDE, mode === 'plan' ? PLAN : ''].filter(Boolean).join('\n\n'),
+  content: [instructions, GUIDE, `It is now ${today()}.`, mode === 'plan' ? PLAN : ''].filter(Boolean).join('\n\n'),
 })
 
 export type Turn = TurnEnd & {
@@ -45,7 +71,7 @@ export type Turn = TurnEnd & {
 
 const describeCall = (call: ToolCall) => {
   const input = call.function.arguments ?? {}
-  const key = ['path', 'pattern', 'url'].find(k => typeof input[k] === 'string')
+  const key = ['path', 'pattern', 'url', 'query'].find(k => typeof input[k] === 'string')
   return key ? String(input[key]) : ''
 }
 
@@ -78,6 +104,7 @@ export const run = async (options: {
     if (options.images?.length && !images) say(`${model} can't see images, so it gets only the text.`)
     messages.push({ role: 'user', content: text, ...(images ? { images } : {}) })
 
+    let nudges = 0
     for (let step = 0; step < MAX_STEPS; step++) {
       let content = ''
       const asked: ToolCall[] = []
@@ -98,7 +125,13 @@ export const run = async (options: {
       }
       messages.push({ role: 'assistant', content, ...(asked.length ? { tool_calls: asked } : {}) })
       if (content.trim()) reply = content
-      if (!asked.length) return { ok: true, reply, calls, contextPct }
+      if (!asked.length) {
+        if (!tools || nudges >= MAX_NUDGES || !gaveUp(content, calls.length > 0)) return { ok: true, reply, calls, contextPct }
+        nudges++
+        say(`Sent ${model} back to look it up with its tools.`)
+        messages.push({ role: 'user', content: NUDGE })
+        continue
+      }
 
       for (const [i, call] of asked.entries()) {
         const name = call.function.name
@@ -107,7 +140,11 @@ export const run = async (options: {
         calls.push(`${name} ${detail}`.trim())
         store?.push({ kind: 'tool', id, name, detail, status: 'running' })
         store?.setState(s => ({ mood: 'working', currentTool: name, turnTools: s.turnTools + 1, status: pick(mascot().verbs) }))
-        const result = await runTool(name, call.function.arguments ?? {}, { cwd, mode, signal, ask })
+        const searches = calls.filter(c => c.startsWith('web_search')).length
+        const result =
+          name === 'web_search' && searches > MAX_SEARCHES
+            ? { output: `That's ${MAX_SEARCHES} searches this turn. Read a result with web_fetch, or answer with what you have.`, error: true }
+            : await runTool(name, call.function.arguments ?? {}, { cwd, mode, signal, ask })
         store?.setState(s => ({
           entries: s.entries.map(e =>
             e.kind === 'tool' && e.id === id
