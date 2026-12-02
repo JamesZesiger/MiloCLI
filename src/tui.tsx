@@ -20,6 +20,10 @@ import { clickAt, column, editorKey, follow, insertText, isDirty, openDoc, reloa
 import { activeKey, getState, push, setState, useSlots, useStore, type Diff, type Slot, type State } from './store.js'
 import * as session from './session.js'
 import { codexModels } from './codex.js'
+import { installedNames } from './ollama/api.js'
+import { startPull, useDownloads } from './ollama/downloads.js'
+import { stopServer } from './ollama/server.js'
+import { ModelsView, MODELS_KEYS, downloadText, useModels } from './models.js'
 import { settings, settingsProblems, SETTING_NAMES, SETTINGS_FILE } from './settings.js'
 import { shade, THEME_NAMES } from './theme.js'
 import type { Entry } from './store.js'
@@ -49,7 +53,8 @@ const HELP = [
   '  /status        show the session, model, mode and account',
   '  /mode [name]   show or switch permission mode',
   '  /agents        list the subagents Claude can use',
-  '  /model [name]  switch model; an OpenAI one (or codex) moves to Codex, a Claude one moves back',
+  '  /model [name]  switch model; an OpenAI one (or codex) moves to Codex, a local one (qwen3:8b) to Ollama, a Claude one back',
+  '  /models        browse local models: /models search <q>, pull <name>, rm <name>, or stop Milo\'s Ollama',
   '  /milo [size]   show the mascot (small or big; thinking, working or error)',
   '  /char [name]   list the mascots, or switch to one: milo, boo or none',
   '  /diff          show or hide the last file change',
@@ -65,6 +70,7 @@ const HELP = [
   '  Ctrl+O         show or hide the last file change',
   '  Ctrl+B         show or hide the file explorer',
   '  Ctrl+T         show or hide the sessions list',
+  '  Ctrl+L         show or hide the local models',
   '  Ctrl+V / Alt+V paste an image or video from the clipboard, or a copied image or video file',
   '  Drag           select text in the workspace; letting go copies it',
   '  Click          show a long prompt of yours in full, or fold it again; on a tool, show its change or open its file',
@@ -87,6 +93,12 @@ const HELP = [
   '  /              filter the list as you type, by name, folder or prompt; Esc clears it',
   '  Del            delete the picked conversation for good (press twice)',
   '  Esc            back to the prompt; the list stays, and Ctrl+T or a click returns to it',
+  c.bold('Local models'),
+  '  Tab            switch between Installed and Discover (ollama.com)',
+  '  / then Enter   search ollama.com; Enter on a model lists its tags and whether each fits this machine',
+  '  Enter / p      use an installed model, or pull the picked tag',
+  '  d / u / x      delete the picked model (press twice) / take it out of memory / cancel a download',
+  '  Esc            back to the prompt; downloads carry on, and the status line shows them',
   c.bold('Command line (while the explorer is open)'),
   '  Enter          run what you typed in your shell; output shows in the terminal pane',
   '  Ctrl+C         stop the running command (twice kills it)',
@@ -110,23 +122,30 @@ const HELP = [
 const CLAUDE_MODELS = ['default', 'opus', 'sonnet', 'haiku', 'fable']
 
 // Milo's own commands, suggested ahead of Claude Code's, and their options.
-const MILO_COMMANDS = ['help', 'commands', 'resume', 'continue', 'status', 'mode', 'agents', 'model', 'milo', 'char', 'diff', 'copy', 'settings', 'theme', 'new', 'exit']
+const MILO_COMMANDS = ['help', 'commands', 'resume', 'continue', 'status', 'mode', 'agents', 'model', 'models', 'milo', 'char', 'diff', 'copy', 'settings', 'theme', 'new', 'exit']
 const OPTIONS: Record<string, readonly string[]> = {
   mode: session.MODES,
-  model: [...CLAUDE_MODELS, 'codex', ...codexModels().map(m => m.slug)],
+  // Local models are known once Ollama has been asked.
+  get model() {
+    return [...CLAUDE_MODELS, 'codex', ...codexModels().map(m => m.slug), ...installedNames]
+  },
+  models: ['search', 'pull', 'rm', 'stop'],
   milo: ['small', 'big', 'thinking', 'working', 'error'],
   settings: SETTING_NAMES,
   theme: THEME_NAMES,
   char: CHARACTER_NAMES,
 }
 
-const formatModels = (s: State, claude: string[], openai: string[]) =>
+const THROUGH: Record<string, string> = { codex: ' through Codex', ollama: ' on this machine' }
+
+const formatModels = (s: State, claude: string[], openai: string[], local: string[]) =>
   [
     c.bold('Models'),
-    `  Now      ${s.model || c.dim('starting…')}${s.provider === 'codex' ? c.dim(' through Codex') : ''}`,
+    `  Now      ${s.model || c.dim('starting…')}${c.dim(THROUGH[s.provider] ?? '')}`,
     `  Claude   ${claude.join(', ')}`,
     `  OpenAI   ${openai.length ? `${openai.join(', ')}, or codex for Codex's default` : c.dim('none yet: sign in with codex login')}`,
-    c.dim('/model <name> switches. Moving between Claude and OpenAI brings the conversation along.'),
+    `  Local    ${local.length ? local.join(', ') : c.dim('none yet: /models finds and downloads them')}`,
+    c.dim('/model <name> switches. Moving between Claude, OpenAI and local models brings the conversation along.'),
   ].join('\n')
 
 const seconds = (ms: number) => {
@@ -540,7 +559,7 @@ const sessionLines = (items: SessionItem[], picked: number, focused: boolean, fr
       // Each working session's spinner is a little out of step with the others.
       mark = st.pending ? c.bold(c.accent('◆')) : st.busy ? c.accent(FRAMES[(frame + i) % FRAMES.length]!) : shown ? c.focus('●') : c.dim('○')
       const doing = st.pending ? c.accent('waiting on you') : st.busy ? `${st.status}…` : st.mood === 'error' ? c.error(st.status) : 'idle'
-      detail = `${folderOf(st.cwd)} · ${doing}${st.provider === 'codex' ? ' · Codex' : ''}`
+      detail = `${folderOf(st.cwd)} · ${doing}${st.provider === 'codex' ? ' · Codex' : st.provider === 'ollama' ? ` · ${st.model}` : ''}`
     } else {
       mark = c.dim('↺')
       detail = `${folderOf(item.info.cwd)} · ${ago(item.info.lastModified)}`
@@ -703,6 +722,8 @@ const DiffView = ({ width, height, diff, scroll, glow }: { width: number; height
 // --- Status line and input box ---------------------------------------------
 
 const StatusLine = ({ width, s, frame, now, notice }: { width: number; s: State; frame: number; now: number; notice: string }) => {
+  // Models being pulled show at the end, wherever the panel is.
+  const pulling = useDownloads().filter(d => !d.done)
   const time = seconds(s.busy ? now - s.turnStarted : s.lastTurnMs)
   const tools = `${s.turnTools} tool${s.turnTools === 1 ? '' : 's'}${s.currentTool ? ` · ${s.currentTool}` : ''}`
   const message = notice
@@ -713,7 +734,7 @@ const StatusLine = ({ width, s, frame, now, notice }: { width: number; s: State;
   return (
     <Box width={width} height={1}>
       <Text wrap="truncate">
-        {`${c.accent(mascot().faces[s.mood])} ${message}  ${c.dim(time)}  ${c.dim(tools)}`}
+        {`${c.accent(mascot().faces[s.mood])} ${message}  ${c.dim(time)}  ${c.dim(tools)}${pulling.map(d => `  ${c.accent(downloadText(d))}`).join('')}`}
       </Text>
     </Box>
   )
@@ -819,6 +840,7 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
   const listed = useRef<SDKSessionInfo[]>([])
   const [explorerOpen, setExplorerOpen] = useState(false)
   const [sessionsOpen, setSessionsOpen] = useState(false)
+  const [modelsOpen, setModelsOpen] = useState(false)
   const [saved, setSaved] = useState<SDKSessionInfo[]>([])
   const [sessionPick, setSessionPick] = useState(0)
   const [sessionTop, setSessionTop] = useState(0)
@@ -829,8 +851,8 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
   const [search, setSearch] = useState<{ query: string; at: number; found: boolean; input: string; cursor: number }>()
   // Naming a session borrows the input box, keeping what was half typed there.
   const [renaming, setRenaming] = useState<{ item: SessionItem; input: string; cursor: number }>()
-  // Where keys go: the prompt, the explorer, the editor or the sessions list.
-  const [focus, setFocus] = useState<'input' | 'explorer' | 'editor' | 'sessions'>('input')
+  // Where keys go: the prompt, the explorer, the editor, the sessions list or the models.
+  const [focus, setFocus] = useState<'input' | 'explorer' | 'editor' | 'sessions' | 'models'>('input')
   const explorerFocused = focus === 'explorer'
   const [doc, setDoc] = useState<Doc>()
   const [openFolders, setOpenFolders] = useState<ReadonlySet<string>>(new Set())
@@ -898,7 +920,7 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
   const workspaceHeight = Math.max(4, rows - HEADER_HEIGHT - 1 - inputHeight)
   const diff = s.showDiff ? (s.pending?.kind === 'permission' && s.pending.diff) || s.lastDiff : undefined
   const page = Math.max(1, workspaceHeight - 3)
-  const sideWidth = sessionsOpen ? Math.min(48, Math.max(24, Math.floor(boxWidth / 3))) : 0
+  const sideWidth = sessionsOpen || modelsOpen ? Math.min(48, Math.max(24, Math.floor(boxWidth / 3))) : 0
   const explorerWidth = explorerOpen ? Math.min(40, Math.max(18, Math.floor(boxWidth / 4))) : sideWidth
   const mainWidth = boxWidth - explorerWidth
   const workspaceLeft = WORKSPACE_LEFT + explorerWidth
@@ -1008,6 +1030,7 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
       setFocus('input')
     } else if (lentBy.current) {
       if (lentBy.current === 'sessions' && sessionsOpen) setFocus('sessions')
+      if (lentBy.current === 'models' && modelsOpen) setFocus('models')
       lentBy.current = undefined
     }
   }, [s.pending])
@@ -1102,6 +1125,17 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
     armed.current = ok ? { action: '', at: 0 } : { action, at: Date.now() }
     return ok
   }
+  const models = useModels({
+    open: modelsOpen,
+    height: workspaceHeight,
+    onUse: name => {
+      setFocus('input')
+      session.useModel(name).catch((err: unknown) => push({ kind: 'note', text: err instanceof Error ? err.message : String(err), tone: 'error' }))
+    },
+    say: setNotice,
+    warn,
+    confirmed,
+  })
   const docName = doc ? basename(doc.path) : ''
   /**
    * Leaves Milo. The first ask only warns when changes would be lost, or
@@ -1142,11 +1176,27 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
       return
     }
     if (explorerOpen) toggleExplorer()
+    setModelsOpen(false)
     void loadSaved()
     setSessionsOpen(true)
     setFocus('sessions')
     chooseSession(shownIndex())
     setNotice('↑↓ move · Enter shows · / filter · n new · r rename · p pin · x close · Del delete · Esc to the prompt · Ctrl+T closes')
+  }
+  // Ctrl+L opens the models, takes the keyboard back to them, or closes them.
+  const toggleModels = () => {
+    if (modelsOpen && focus !== 'models') return setFocus('models')
+    if (modelsOpen) {
+      setModelsOpen(false)
+      setFocus('input')
+      return
+    }
+    if (explorerOpen) toggleExplorer()
+    setSessionsOpen(false)
+    setSessionFilter(undefined)
+    setModelsOpen(true)
+    setFocus('models')
+    setNotice(MODELS_KEYS)
   }
   /** Picks a session, scrolling the list just enough to show it. */
   const chooseSession = (index: number) => {
@@ -1354,7 +1404,7 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
   const note = (text: string, tone: 'dim' | 'error' | 'raw' = 'raw') => push({ kind: 'note', text, tone })
   const ask = <T,>(work: (q: NonNullable<ReturnType<typeof session.current>>) => Promise<T>, show: (result: T) => string) => {
     const q = session.current()
-    if (getState().provider === 'codex') return note("That's a Claude Code command. /model opus goes back to Claude.", 'dim')
+    if (getState().provider !== 'claude') return note("That's a Claude Code command. /model opus goes back to Claude.", 'dim')
     if (!q) return note('Claude Code is still starting.', 'dim')
     work(q)
       .then(result => note(show(result)))
@@ -1383,8 +1433,8 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
       case '/status': {
         const s = getState()
         const info = { model: s.model, mode: MODE_LABELS[s.mode] ?? s.mode, sessionId: s.sessionId, contextPct: s.contextPct }
-        if (s.provider === 'codex') {
-          note(`${formatStatus(info)}\n  Provider    OpenAI, through Codex`)
+        if (s.provider !== 'claude') {
+          note(`${formatStatus(info)}\n  Provider    ${s.provider === 'codex' ? 'OpenAI, through Codex' : 'Ollama, on this machine'}`)
           return true
         }
         ask(
@@ -1399,7 +1449,7 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
           const claude = session.current()?.supportedModels().then(models => models.map(m => m.value))
           void (claude ?? Promise.resolve(CLAUDE_MODELS))
             .catch(() => CLAUDE_MODELS)
-            .then(list => note(formatModels(getState(), list, codexModels().map(m => m.slug))))
+            .then(list => note(formatModels(getState(), list, codexModels().map(m => m.slug), [...installedNames])))
           return true
         }
         session
@@ -1409,6 +1459,23 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
             if (!switched) session.submit(text)
           })
           .catch((err: unknown) => note(err instanceof Error ? err.message : String(err), 'error'))
+        return true
+      }
+      case '/models': {
+        const [what, ...rest] = args
+        const name = rest.join(' ').trim()
+        if (!what) {
+          if (!modelsOpen) toggleModels()
+          else setFocus('models')
+        } else if (what === 'search') {
+          if (!modelsOpen) toggleModels()
+          models.runSearch(name)
+        } else if (what === 'pull' && name)
+          startPull(name, d => note(d.error ? `Couldn't pull ${name}: ${d.error}` : `Pulled ${name}. /model ${name} talks to it.`, d.error ? 'error' : 'dim'))
+        else if (what === 'rm' && name) models.remove(name)
+        else if (what === 'stop')
+          void stopServer().then(stopped => note(stopped ? "Stopped Milo's Ollama container." : "Milo's Ollama container wasn't running.", 'dim'))
+        else note('/models, or /models search <words>, pull <name>, rm <name> or stop.', 'dim')
         return true
       }
       case '/mode': {
@@ -1538,6 +1605,7 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
   const inSide = (x: number, y: number) =>
     x >= EXPLORER_LEFT && x < EXPLORER_LEFT + explorerWidth && y >= WORKSPACE_TOP - 1 && y < WORKSPACE_TOP - 1 + workspaceHeight
   const inSessions = (x: number, y: number) => sessionsOpen && inSide(x, y)
+  const inModels = (x: number, y: number) => modelsOpen && inSide(x, y)
   const inExplorer = (x: number, y: number) =>
     explorerOpen && x >= EXPLORER_LEFT && x < EXPLORER_LEFT + explorerWidth && y >= WORKSPACE_TOP - 1 && y < WORKSPACE_TOP - 1 + workspaceHeight
 
@@ -1547,6 +1615,7 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
     if (event.kind === 'wheel') {
       const delta = event.direction * WHEEL_LINES
       if (inSessions(event.x, event.y)) setSessionTop(Math.max(0, Math.min(sessionRows.length - treeHeight, sessionTop + delta)))
+      else if (inModels(event.x, event.y)) models.scroll(delta)
       else if (inExplorer(event.x, event.y)) setExplorerTop(Math.max(0, Math.min(tree.length - treeHeight, treeTop + delta)))
       else if (inEditor(event.x, event.y)) setDoc(d => d && { ...d, top: Math.max(0, Math.min(d.lines.length - editorHeight, d.top + delta)) })
       else if (diff) setDiffScroll(v => Math.max(0, v + delta))
@@ -1560,6 +1629,11 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
       if (event.y < TREE_TOP || index === undefined) return
       setSessionPick(index)
       showSession(sessionItems[index])
+      return
+    }
+    if (event.kind === 'press' && inModels(event.x, event.y)) {
+      setFocus('models')
+      if (event.y >= TREE_TOP) models.click(event.y - TREE_TOP)
       return
     }
     if (event.kind === 'press' && inExplorer(event.x, event.y)) {
@@ -1647,20 +1721,23 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
       return
     }
     // Both swap what the input box holds, so a name being typed would go astray.
-    if (renaming && key.ctrl && (ch === 'b' || ch === 't')) return warn('Finish the name first: Enter saves it, Esc cancels.')
-    if (search && key.ctrl && (ch === 'b' || ch === 't')) endSearch(true)
+    if (renaming && key.ctrl && (ch === 'b' || ch === 't' || ch === 'l')) return warn('Finish the name first: Enter saves it, Esc cancels.')
+    if (search && key.ctrl && (ch === 'b' || ch === 't' || ch === 'l')) endSearch(true)
     if (key.ctrl && ch === 'b') {
       if (sessionsOpen) {
         setSessionsOpen(false)
         setSessionFilter(undefined)
       }
+      setModelsOpen(false)
       return toggleExplorer()
     }
     if (key.ctrl && ch === 't') return toggleSessions()
+    if (key.ctrl && ch === 'l') return toggleModels()
     if ((key.pageUp || key.pageDown) && focus !== 'editor') {
       const delta = key.pageUp ? -page : page
       if (explorerFocused) moveTo(picked + (key.pageUp ? -treeHeight : treeHeight))
       else if (focus === 'sessions') chooseSession(sessionPicked + (key.pageUp ? -1 : 1) * Math.max(1, Math.floor(treeHeight / 2)))
+      else if (focus === 'models') models.key('', key)
       else if (diff) setDiffScroll(v => Math.max(0, v + delta))
       else if (showTerminal) setTermScroll(v => Math.max(0, v - delta))
       else setScroll(v => Math.max(0, v - delta))
@@ -1688,6 +1765,12 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
       if (next) return setDoc(follow(next, editorHeight, editorWidth))
       // Keep other keys from the prompt; Shift+Tab still switches mode.
       if (!(key.tab && key.shift)) return
+    }
+    if (focus === 'models') {
+      if (models.key(ch, key)) return
+      if (key.escape) return setFocus('input')
+      // Keep other typing out of the hidden input; Shift+Tab and Ctrl keys still work.
+      if (!key.ctrl && !key.meta && !(key.tab && key.shift)) return
     }
     if (focus === 'sessions') {
       const item = sessionItems[sessionPicked]
@@ -1882,6 +1965,17 @@ export const App = ({ columns, rows }: { columns: number; rows: number }) => {
             top={sessionTop}
             focused={focus === 'sessions'}
             filter={sessionFilter}
+          />
+        )}
+        {modelsOpen && (
+          <ModelsView
+            width={explorerWidth}
+            height={workspaceHeight}
+            lines={models.lines(focus === 'models')}
+            top={models.top}
+            focused={focus === 'models'}
+            tab={models.tab}
+            query={models.query}
           />
         )}
         {explorerOpen && (

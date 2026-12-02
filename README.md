@@ -41,6 +41,8 @@ themes suit dark and light terminals.
   the same account, settings, skills and subagents as Claude Code.
 - Optional, for OpenAI models: Codex signed in with `codex login` (a ChatGPT
   plan works; no API key needed).
+- Optional, for local models: Ollama running, or podman for Milo to run it in
+  a container.
 
 ## Getting started
 
@@ -105,7 +107,8 @@ edits, Plan and Auto.
 | `/status`        | Show the folder, session, model, mode and account              |
 | `/mode [name]`   | Show or switch the permission mode                             |
 | `/agents`        | List the subagents Claude can use                              |
-| `/model [name]`  | Switch model: an OpenAI one, or `codex`, moves to Codex; a Claude one moves back |
+| `/model [name]`  | Switch model: an OpenAI one, or `codex`, moves to Codex; a local one, like `qwen3:8b`, moves to Ollama; a Claude one moves back |
+| `/models`        | Browse local models; or `search <words>`, `pull <name>`, `rm <name>`, or `stop` Milo's Ollama container |
 | `/milo [size]`   | Show the mascot: `small` or `big`, or `thinking`, `working`, `error` |
 | `/char [name]`   | List the mascots, or switch to one: `milo`, `boo` or `none`    |
 | `/diff`          | Show or hide the last file change                              |
@@ -133,7 +136,7 @@ Codex can't ask before each action, so the permission mode picks its sandbox:
 Plan reads only, Default and Accept edits can change files in the folder, and
 Auto has full access. Claude Code's own commands, subagents and questions
 aren't there with Codex, and Ctrl+O shows a file's change since the last
-commit. Plain mode always uses Claude.
+commit.
 
 ### Codex agents for Claude
 
@@ -154,6 +157,33 @@ brief, and then have Claude check both reports against the code before it
 answers. Outside Milo the Codex tool doesn't exist, so a skill like this should
 say what to do without it.
 
+### Local models through Ollama
+
+Ctrl+L (or `/models`) opens the models panel. **Installed** lists the models on
+this machine; Enter talks to the picked one. **Discover** searches ollama.com
+(press `/`, type, Enter); Enter on a model lists its tags with their download
+size and context, marked by whether each fits this machine: ● on the GPU, ◐ on
+the CPU only, ✕ too big. Enter or `p` on a tag pulls it. Downloads show as bars
+in the panel and on the status line, and carry on with the panel closed; `x`
+cancels one. `d` deletes a model (press twice) and `u` takes it out of memory.
+
+Milo uses the Ollama at `OLLAMA_HOST`, or the `ollama_url` setting. When none
+is answering, it starts `docker.io/ollama/ollama` in a podman container called
+`milo-ollama`, with models kept in a podman volume of the same name; it stays
+up after Milo exits, and `/models stop` stops it. Podman only hands it the
+NVIDIA GPU once `nvidia-ctk` has written a CDI spec; until then models run on
+the CPU, and Milo says how to fix that.
+
+A local model runs in Milo's own agent loop, with tools that only look:
+`read_file`, `list_dir`, `glob` and `grep` within the folder, and `web_fetch`,
+which asks first unless the mode is Auto. It can't change files or run
+commands. Switching to and from a local model brings the conversation along,
+as with Codex. The conversation lives in memory, so it ends when Milo does.
+
+While you talk to Claude, Milo also gives it a `Local agent` tool
+(`mcp__ollama__agent`), for work that should stay on the machine. It uses the
+`local_model` setting, or the first installed model that can use tools.
+
 ### Keys
 
 | Key            | What it does                                                    |
@@ -165,6 +195,7 @@ say what to do without it.
 | Ctrl+O         | Show or hide the last file change                               |
 | Ctrl+B         | Show or hide the file explorer                                  |
 | Ctrl+T         | Show or hide the sessions list                                  |
+| Ctrl+L         | Show or hide the local models                                   |
 | Drag           | Select text in the workspace; letting go copies it              |
 | Click          | Show a long prompt of yours in full, or fold it again. On a tool line, show the change it made, or open its file in the editor |
 | ↑ ↓            | Move between the input's lines, then through earlier prompts    |
@@ -240,6 +271,9 @@ line. Claude Code's settings stay in `~/.claude`.
 | `default_mode` | The permission mode Milo starts in: Default, Accept edits, Plan or Auto |
 | `theme`        | Milo's colors: milo, tabby, ocean, forest, violet or light   |
 | `character`    | The mascot and its personality: milo, boo or none            |
+| `ollama_url`   | Where Milo finds Ollama (`OLLAMA_HOST` comes first)          |
+| `local_runtime`| What Milo does when Ollama isn't running: `podman` starts it, `none` leaves it to you |
+| `local_model`  | The local model Claude's local agent uses when it doesn't name one |
 
 Set one from inside Milo with `/settings default_mode Auto`.
 
@@ -273,7 +307,11 @@ conversation, waiting for any reply in progress to finish. Characters live in
 src/
   index.ts      entry point
   tui.tsx       the full-screen app (Ink)
-  session.ts    the background Claude Code session
+  session.ts    each session: queueing, stopping and switching its backend
+  backends/     who answers: Claude Code, Codex or Ollama
+  ollama/       local models: the server, its API, ollama.com, downloads, tools and the agent loop
+  models.tsx    the models panel
+  delegate.ts   the Codex and local agent tools Milo gives Claude
   commands.ts   Milo's slash commands
   explorer.ts   the file tree
   editor.ts     the code editor

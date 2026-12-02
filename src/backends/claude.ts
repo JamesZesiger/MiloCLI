@@ -106,7 +106,7 @@ const diffFor = (tool: string, input: Record<string, unknown>): Diff | undefined
   return undefined
 }
 
-const toolName = (name: string) => (name === delegate.TOOL ? 'Codex agent' : name)
+const toolName = (name: string) => (name === delegate.TOOL ? 'Codex agent' : name === delegate.LOCAL_TOOL ? 'Local agent' : name)
 
 /** claude-opus-5-5 → Opus 5.5; anything else as given. */
 const modelName = (id: string) => {
@@ -191,8 +191,9 @@ export const claude = ({ store, endTurn, forceStop }: Context): Backend & { quer
   // --- The Claude Code session ----------------------------------------------
 
   let session: ReturnType<typeof query> | undefined
-  // The Codex agent tool given to this session's Claude.
+  // The Codex and local agent tools given to this session's Claude.
   let tools: ReturnType<typeof delegate.server> | undefined
+  let localTools: ReturnType<typeof delegate.localServer> | undefined
   // Plans with a usage limit (Pro, Max, Team, Enterprise) don't charge per token,
   // so the SDK's dollar estimate only means something without a subscription.
   let billedPerToken = false
@@ -247,7 +248,7 @@ export const claude = ({ store, endTurn, forceStop }: Context): Backend & { quer
           const diff = diffFor(block.name, input)
           const file = typeof input.file_path === 'string' ? input.file_path : undefined
           push({ kind: 'tool', id: block.id, name: toolName(block.name), detail: summarize(input), status: 'running', file, diff })
-          if (block.name === 'Agent' || block.name === 'Task' || block.name === delegate.TOOL) {
+          if (block.name === 'Agent' || block.name === 'Task' || block.name === delegate.TOOL || block.name === delegate.LOCAL_TOOL) {
             agentCalls.add(block.id)
             countAgents()
           }
@@ -286,6 +287,7 @@ export const claude = ({ store, endTurn, forceStop }: Context): Backend & { quer
   const start = (resume?: string, permissionMode?: PermissionMode) => {
     inbox = createInbox()
     tools = delegate.server(store)
+    localTools = delegate.localServer(store)
     const current = query({
       prompt: inbox.messages,
       options: {
@@ -295,7 +297,7 @@ export const claude = ({ store, endTurn, forceStop }: Context): Backend & { quer
         includePartialMessages: true,
         systemPrompt: { type: 'preset', preset: 'claude_code', append: persona() },
         settingSources: ['user', 'project', 'local'],
-        mcpServers: { codex: tools.config },
+        mcpServers: { codex: tools.config, ollama: localTools.config },
         canUseTool,
         spawnClaudeCodeProcess: spawnClaudeCode,
       },
@@ -337,6 +339,8 @@ export const claude = ({ store, endTurn, forceStop }: Context): Backend & { quer
     close: () => {
       tools?.stopAll()
       tools = undefined
+      localTools?.stopAll()
+      localTools = undefined
       inbox?.close()
       inbox = undefined
       session?.close()

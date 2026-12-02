@@ -49,11 +49,11 @@ export type Pending =
       resolve: (answers: Record<string, string>) => void
     }
 
-export type Provider = 'claude' | 'codex'
+export type Provider = 'claude' | 'codex' | 'ollama'
 
 export type State = {
   entries: Entry[]
-  /** Who answers: Claude Code, or OpenAI's models through Codex. */
+  /** Who answers: Claude Code, OpenAI's models through Codex, or a local model through Ollama. */
   provider: Provider
   model: string
   contextPct: number | undefined

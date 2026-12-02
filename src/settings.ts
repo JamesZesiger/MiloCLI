@@ -23,13 +23,29 @@ const TEMPLATE = `# Milo settings. Each line looks like: key = "value"
 # The mascot and the personality it gives Claude: ${CHARACTER_NAMES.join(', ')}.
 # none is Claude's own voice. /char shows them.
 # character = "milo"
+
+# Where Milo finds Ollama for local models. OLLAMA_HOST, if set, comes first.
+# ollama_url = "http://127.0.0.1:11434"
+
+# What Milo does when Ollama isn't running: podman starts it in a container,
+# none leaves it to you.
+# local_runtime = "podman"
+
+# The local model Claude's local agent uses when it doesn't name one.
+# local_model = "qwen3:8b"
 `
 
 export type Settings = {
   defaultMode?: PermissionMode
   theme?: ThemeName
   character?: CharacterName
+  ollamaUrl?: string
+  localRuntime?: LocalRuntime
+  localModel?: string
 }
+
+export type LocalRuntime = 'podman' | 'none'
+
 
 /** Matches "Auto", "auto mode", "accept_edits", "acceptEdits" and so on. */
 export const parseMode = (value: string) => {
@@ -66,6 +82,31 @@ const KNOWN: Record<string, Known> = {
       const character = findCharacter(value)
       if (!character) return `character should be one of ${CHARACTER_NAMES.join(', ')}`
       into.character = character
+    },
+  },
+  ollama_url: {
+    about: 'where Milo finds Ollama for local models (OLLAMA_HOST comes first)',
+    get: from => from.ollamaUrl,
+    apply: (value, into) => {
+      if (!/^https?:\/\/[^\s]+$/.test(value)) return 'ollama_url should be a URL, like http://127.0.0.1:11434'
+      into.ollamaUrl = value.replace(/\/+$/, '')
+    },
+  },
+  local_runtime: {
+    about: "what Milo does when Ollama isn't running: podman starts it in a container, none leaves it to you",
+    get: from => from.localRuntime,
+    apply: (value, into) => {
+      const runtime = value.toLowerCase()
+      if (runtime !== 'podman' && runtime !== 'none') return 'local_runtime should be podman or none'
+      into.localRuntime = runtime
+    },
+  },
+  local_model: {
+    about: "the local model Claude's local agent uses when it doesn't name one",
+    get: from => from.localModel,
+    apply: (value, into) => {
+      if (!value.trim()) return 'local_model should name a model, like qwen3:8b'
+      into.localModel = value.trim()
     },
   },
 }

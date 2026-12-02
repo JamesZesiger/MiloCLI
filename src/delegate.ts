@@ -1,11 +1,16 @@
-// A tool Milo gives Claude: hand a task to a Codex agent running an OpenAI
-// model, and get back what it said, ran and changed. Passing the thread id
-// back keeps going with the same agent, so Claude can review its work and
-// send it round again.
+// Tools Milo gives Claude: hand a task to a Codex agent running an OpenAI
+// model, or to a local model through Ollama, and get back what it said and
+// did. Passing the thread or conversation id back keeps going with the same
+// agent, so Claude can review its work and send it round again.
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk'
+import { randomUUID } from 'node:crypto'
 import { relative } from 'node:path'
 import { z } from 'zod'
 import * as codex from './codex.js'
+import * as agent from './ollama/agent.js'
+import * as ollama from './ollama/api.js'
+import { ensureServer } from './ollama/server.js'
+import { settings } from './settings.js'
 import type { SlotStore } from './store.js'
 
 /** The tool's name as Claude Code knows it: mcp__<server>__<tool>. */
@@ -95,6 +100,88 @@ export const server = (store: SlotStore) => {
             files.size ? `Changed: ${[...files].join(', ')}` : 'Changed no files.',
             ...problems.map(p => `Problem: ${p}`),
             ...(threadId ? [`thread_id: ${threadId} (pass it back to continue with this agent)`] : []),
+          ]
+          return { content: [{ type: 'text', text: report.join('\n') }], isError: !end.ok }
+        },
+      ),
+    ],
+  })
+  return { config, stopAll }
+}
+
+// --- A local model -----------------------------------------------------------
+
+/** The local agent's name as Claude Code knows it. */
+export const LOCAL_TOOL = 'mcp__ollama__agent'
+
+const LOCAL_INSTRUCTIONS =
+  'Another agent, Claude, handed you this task inside Milo, a terminal app. Do it, then finish with a short report for Claude: what you found, with file paths, and anything you could not check.'
+
+const describeLocal = () => {
+  const models = [...ollama.installedNames]
+  return [
+    "Hands a task to a local model running on the user's machine through Ollama: private, and free of plan limits, but smaller and slower than you.",
+    'It can read, list and search files in the current folder and fetch web pages, but cannot change files or run commands.',
+    'Use it when the user asks for a local model, or for reading and summarising work that should stay on the machine.',
+    models.length ? `Installed models: ${models.join(', ')}.` : '',
+    settings.localModel ? `Leave model out for ${settings.localModel}.` : 'Leave model out for the first installed model that can use tools.',
+    'It returns a conversation_id: pass it back to continue with the same agent.',
+  ]
+    .filter(Boolean)
+    .join(' ')
+}
+
+/** The model to use when Claude doesn't name one: the setting, or the first installed one with tools. */
+const defaultLocalModel = async () => {
+  if (settings.localModel) return settings.localModel
+  for (const model of await ollama.installed())
+    if ((await agent.modelInfo(model.name)).capabilities.includes('tools')) return model.name
+  return undefined
+}
+
+/** Like `server`, for the local agent; its conversations last as long as the Claude Code session. */
+export const localServer = (store: SlotStore) => {
+  const running = new Set<AbortController>()
+  const conversations = new Map<string, { model: string; messages: ollama.Message[] }>()
+  const stopAll = () => {
+    for (const stop of running) stop.abort()
+    running.clear()
+  }
+  const config = createSdkMcpServer({
+    name: 'ollama',
+    version: '1.0.0',
+    alwaysLoad: true,
+    tools: [
+      tool(
+        'agent',
+        describeLocal(),
+        {
+          prompt: z.string().describe('The task, with everything the agent needs to know: it sees none of this conversation.'),
+          model: z.string().optional().describe('An installed Ollama model, like qwen3:8b.'),
+          conversation_id: z.string().optional().describe('Continue an earlier agent instead of starting a new one.'),
+        },
+        async ({ prompt, model, conversation_id }, extra) => {
+          const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true })
+          const started = await ensureServer(text => store.setState({ status: text }))
+          if (!started.ok) return fail(started.error)
+          const id = conversation_id && conversations.has(conversation_id) ? conversation_id : randomUUID()
+          const messages = conversations.get(id)?.messages ?? []
+          const name = model ?? conversations.get(id)?.model ?? (await defaultLocalModel().catch(() => undefined))
+          if (!name) return fail('No local model can take this: none is installed that can use tools. The user can pull one with /models.')
+          conversations.set(id, { model: name, messages })
+          const stop = new AbortController()
+          ;(extra as { signal?: AbortSignal }).signal?.addEventListener('abort', () => stop.abort())
+          running.add(stop)
+          const { mode, cwd } = store.getState()
+          if (!messages.length) messages.push(agent.systemMessage(mode, LOCAL_INSTRUCTIONS))
+          if (store.getState().busy) store.setState({ status: `${name} is working…` })
+          const end = await agent.run({ cwd, model: name, mode, messages, text: prompt, signal: stop.signal }).finally(() => running.delete(stop))
+          const report = [
+            end.ok ? end.reply || '(The agent finished without saying anything.)' : end.stopped ? 'Stopped before it finished.' : `Failed: ${end.error}`,
+            '',
+            `Agent: ${name}`,
+            end.calls.length ? `Used:\n${end.calls.map(c => `- ${c}`).join('\n')}` : 'Used no tools.',
+            `conversation_id: ${id} (pass it back to continue with this agent)`,
           ]
           return { content: [{ type: 'text', text: report.join('\n') }], isError: !end.ok }
         },

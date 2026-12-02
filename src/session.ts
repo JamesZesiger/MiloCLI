@@ -1,6 +1,6 @@
 // The background sessions for the full-screen app. Each one sends prompts to
-// its backend (Claude Code, or Codex with an OpenAI model picked; see
-// backends/), queues the ones sent mid-turn, and stops, moves and switches it.
+// its backend (Claude Code, Codex with an OpenAI model picked, or Ollama with
+// a local one; see backends/), queues the ones sent mid-turn, and stops, moves and switches it.
 // Several can run at once, each in its own folder; the exports act on the one
 // on screen.
 import { deleteSession, type PermissionMode } from '@anthropic-ai/claude-agent-sdk'
@@ -9,6 +9,7 @@ import { settings } from './settings.js'
 import { clip, summarize, type Backend } from './backends/backend.js'
 import { claude } from './backends/claude.js'
 import { codexBackend } from './backends/codex.js'
+import { ollamaBackend } from './backends/ollama.js'
 import { history } from './commands.js'
 import { withAttachments } from './images.js'
 import { mascot } from './characters.js'
@@ -71,7 +72,9 @@ const createSession = (key: string) => {
 
   const context = { store, endTurn: (failure?: string, cost?: string) => endTurn(failure, cost), forceStop: () => forceStop() }
   const claudeCode = claude(context)
-  const backends: Record<Provider, Backend> = { codex: codexBackend(context), claude: claudeCode }
+  // The first that claims a model's name runs it: Ollama before Codex, so a
+  // local gpt-oss:20b stays local, and Claude takes whatever's left.
+  const backends: Record<Provider, Backend> = { ollama: ollamaBackend(context), codex: codexBackend(context), claude: claudeCode }
   const backend = () => backends[getState().provider]
   const queued: string[] = []
 
@@ -236,7 +239,7 @@ const createSession = (key: string) => {
 
   /**
    * Switches model, moving to whichever backend runs it ("codex" for Codex's
-   * default); a move starts a fresh conversation. Returns false for a Claude
+   * default, qwen3:8b for a local one); a move starts a fresh conversation. Returns false for a Claude
    * model while on Claude, which /model handles itself.
    */
   const useModel = async (name: string): Promise<boolean> => {
